@@ -273,15 +273,26 @@ _FR_MONTHS = {
 }
 
 
+# Built once: a regex alternation of the real French month names, so the date
+# pattern can be found *anywhere* inside the aria-label instead of requiring
+# it to be the last thing in the string. Anchoring to "$" broke as soon as the
+# real widget appended anything after the year (e.g. the availability phrase).
+_MONTH_ALTERNATION = "|".join(re.escape(m) for m in _FR_MONTHS)
+_DATE_IN_LABEL_RE = re.compile(
+    rf"(\d{{1,2}})\s+({_MONTH_ALTERNATION})\s+(\d{{4}})", re.IGNORECASE
+)
+
+
 def _parse_cell_date(aria_label: str) -> date | None:
     """
-    Parse a date from a gridcell aria-label like:
+    Find a "<day> <month_fr> <year>" date pattern anywhere inside a gridcell's
+    aria-label, e.g.:
       "Choisissez le lundi 14 septembre 2026"
       "Not available mercredi 2 septembre 2026"
-    Returns None if the label cannot be parsed.
+      "dimanche 20 septembre 2026, Moins de 10% des trains"   <- trailing text OK
+    Returns None if no such pattern is present.
     """
-    # Match: <any text> <weekday> <day> <month_fr> <year>
-    m = re.search(r"(\d{1,2})\s+(\w+)\s+(\d{4})$", aria_label)
+    m = _DATE_IN_LABEL_RE.search(aria_label)
     if not m:
         return None
     day_n  = int(m.group(1))
@@ -293,22 +304,33 @@ def _parse_cell_date(aria_label: str) -> date | None:
 
 
 def _cell_availability(aria_label: str, cell_text: str) -> str:
-    """Derive the display availability string from the cell's aria-label and text."""
+    """
+    Derive the display availability string. Checked against BOTH the
+    aria-label and the on-screen cell text, because the SNCF widget encodes
+    the category as a colour and only exposes the wording to screen readers
+    (via aria-label) — the visible cell_text is often just the day number.
+    """
     if "Not available" in aria_label:
         return "–"
+    haystack = f"{aria_label} {cell_text}"
     for label, short in AVAILABILITY_LABELS.items():
-        if label in cell_text:
+        if label in haystack:
             return short
     return "❓"
 
 
-def read_calendar(driver: webdriver.Chrome) -> list[DayResult]:
+def read_calendar(driver: webdriver.Chrome, debug: bool = False) -> list[DayResult]:
     """
     Read all visible gridcells in the calendar and return a DayResult per day.
     Only days that are selectable (i.e. not "Not available") are included.
+
+    With debug=True, prints every cell's raw aria-label alongside what we
+    parsed from it, so you can spot a format mismatch immediately instead of
+    a day silently disappearing.
     """
     cells = driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]')
     results: list[DayResult] = []
+    unparsed = 0
 
     for cell in cells:
         try:
@@ -319,10 +341,18 @@ def read_calendar(driver: webdriver.Chrome) -> list[DayResult]:
 
         day = _parse_cell_date(aria)
         if day is None:
+            unparsed += 1
+            if debug:
+                print(f"    [debug] ⚠️  could not parse a date from aria-label: {aria!r}")
             continue
 
         avail = _cell_availability(aria, text)
+        if debug:
+            print(f"    [debug] {day.isoformat()}  avail={avail!r}  aria={aria!r}")
         results.append(DayResult(date=day, availability=avail))
+
+    if debug and unparsed:
+        print(f"    [debug] {unparsed} gridcell(s) had no parseable date — see warnings above.")
 
     # Sort by date
     results.sort(key=lambda r: r.date)
@@ -396,7 +426,7 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
     # This guarantees the panel has refreshed before we inspect it.
     # French long date format: "dimanche 13 septembre 2026"  (weekday + our fragment)
     try:
-        WebDriverWait(driver, DEFAULT_WAIT).until(
+        WebDriverWait(driver, 5).until(
             EC.text_to_be_present_in_element(
                 (By.CSS_SELECTOR, "time"),
                 target_fragment,
@@ -413,20 +443,24 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
             return []
         # Panel is showing a different day — the click may not have registered
 
-    # Fast-path: no trains → the alert is already showing "Aucune place MAX …"
-    try:
-        alert_el = driver.find_element(By.CSS_SELECTOR, '[role="alert"] p')
-        if "Aucune place MAX" in (alert_el.text or ""):
-            return []
-    except NoSuchElementException:
-        pass
+    # Wait for whichever appears first: the "no seats" alert, or the first
+    # train card. This replaces a racy "check-once-then-wait-15s" pattern
+    # that, if the alert rendered a moment late, wasted a full 15 seconds
+    # per empty day waiting for train cards that were never coming.
+    def _alert_or_trains(drv):
+        alerts = drv.find_elements(By.CSS_SELECTOR, '[role="alert"] p')
+        if alerts and "Aucune place MAX" in (alerts[0].text or ""):
+            return "empty"
+        if drv.find_elements(By.CSS_SELECTOR, '[class*="trainNumber"]'):
+            return "trains"
+        return False
 
-    # Trains are present — wait for the first card to be visible
     try:
-        WebDriverWait(driver, DEFAULT_WAIT).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, '[class*="trainNumber"]'))
-        )
+        outcome = WebDriverWait(driver, 8).until(_alert_or_trains)
     except TimeoutException:
+        return []
+
+    if outcome == "empty":
         return []
 
     time.sleep(0.2)  # let all cards finish rendering
@@ -572,6 +606,16 @@ def send_notification_email(
         print("⚠️  SNCF_SMTP_USER / SNCF_SMTP_PASS not set — skipping email notification.")
         return
 
+    # Masked sanity check — never prints the real secret, just confirms the
+    # environment variables were actually picked up and roughly what shape
+    # they have (helps catch stray spaces, wrong var exported in another
+    # shell session, etc.) without leaking credentials to stdout/logs.
+    masked_user = smtp_user[:2] + "***" + smtp_user[smtp_user.find("@"):] if "@" in smtp_user else "***"
+    print(f"    [debug] SMTP login as {masked_user}, app-password length={len(smtp_pass)} chars")
+    if " " in smtp_pass:
+        print("    [debug] ⚠️  SNCF_SMTP_PASS contains a space — Gmail app passwords are shown "
+              "as 'abcd efgh ijkl mnop' but should be used WITHOUT the spaces.")
+
     lines = [f"{len(matches)} matching train(s) found:\n"]
     for rule, day, train in matches:
         lines.append(
@@ -630,6 +674,12 @@ def main() -> None:
         help="Chemin vers un fichier TOML de règles de notification par email "
              "(voir la doc en tête du fichier pour le format).",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Affiche l'aria-label brut de chaque case du calendrier et ce qui "
+             "en a été extrait — utile pour diagnostiquer un jour manquant.",
+    )
     args = parser.parse_args()
 
     print(f"\n🚆  MAX PLANNER Scraper")
@@ -650,7 +700,7 @@ def main() -> None:
 
         # ── 2. Read the 30-day calendar overview ───────────────────────────
         print("📅  Lecture du calendrier …")
-        days = read_calendar(driver)
+        days = read_calendar(driver, debug=args.debug)
         available = [d for d in days if d.availability != "–"]
         print(f"    {len(days)} jours trouvés, {len(available)} disponibles.\n")
 
