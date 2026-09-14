@@ -18,6 +18,10 @@ fields and the date (always today), submits the form, then:
 
 Output is printed to stdout in a human-readable table.
 
+Optionally, it can send you an email when a train matches conditions you
+define in a JSON rules file (day of week, time window, origin/destination,
+minimum seats). See --notify-config below.
+
 Dependencies (managed by uv)
 -----------------------------
     selenium
@@ -27,15 +31,34 @@ Usage
 -----
     uv run python max_planner_scraper.py --origin "METZ" --destination "PARIS EST"
     uv run python max_planner_scraper.py --origin "LYON" --destination "MARSEILLE" --headless
+
+    # With email notifications:
+    uv run python max_planner_scraper.py --origin "METZ" --destination "PARIS EST" \\
+        --notify-config notify_rules.toml
+
+Email credentials
+------------------
+Never put your SMTP password in the JSON config or on the command line.
+Set it as an environment variable instead:
+
+    export SNCF_SMTP_USER="you@gmail.com"
+    export SNCF_SMTP_PASS="app-specific-password"
+
+The TOML config only holds non-secret settings (host, port, from/to addresses)
+plus your matching rules.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import smtplib
 import time
+import tomllib
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time as dtime
+from email.mime.text import MIMEText
 
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -67,6 +90,13 @@ AVAILABILITY_LABELS = {
 
 # How long to wait (seconds) for elements to appear after interactions
 DEFAULT_WAIT = 15
+
+# Weekday name -> Python weekday() index (Monday=0 ... Sunday=6)
+_WEEKDAY_NAMES = {
+    "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+    "friday": 4, "saturday": 5, "sunday": 6,
+    "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
+}
 
 
 # ── Data classes ───────────────────────────────────────────────────────────────
@@ -416,6 +446,163 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
     return trains
 
 
+# ── Notification rules ──────────────────────────────────────────────────────────
+#
+# Rules live in a TOML file you edit by hand — no code changes needed to add,
+# remove, or tweak a condition. Example file (see notify_rules.example.toml):
+#
+#   [email]
+#   to = "you@example.com"
+#   from = "sncf-bot@example.com"
+#   smtp_host = "smtp.gmail.com"
+#   smtp_port = 587
+#   use_tls = true
+#
+#   [[rules]]
+#   name = "Friday evening Metz -> Paris"
+#   weekdays = ["friday"]
+#   after = "17:00"
+#   origin = "METZ"
+#   destination = "PARIS EST"
+#   min_seats = 1
+#
+#   [[rules]]
+#   name = "Any weekend morning train"
+#   weekdays = ["saturday", "sunday"]
+#   after = "06:00"
+#   before = "12:00"
+#
+# Notes on fields (all optional except "weekdays" is recommended):
+#   weekdays     list of day names (case-insensitive, full or 3-letter).
+#                Omit or use [] to match every day.
+#   after/before "HH:MM" strings, compared against the train's departure time.
+#                Omit either bound to leave it open-ended.
+#   origin       Substring to match against the train's origin station.
+#                Omit to match whatever --origin was searched.
+#   destination  Same, for destination station.
+#   min_seats    Minimum number of free seats required (parsed from the
+#                "N places restantes" text). Omit to just require > 0 seats.
+
+def _parse_hhmm(value: str | None) -> dtime | None:
+    if not value:
+        return None
+    h, m = value.split(":")
+    return dtime(int(h), int(m))
+
+
+def _extract_seat_count(seats_text: str) -> int:
+    """
+    "40 places restantes" -> 40
+    "Aucune place"         -> 0
+    Anything unparseable    -> 0 (treated as unavailable, safest default)
+    """
+    m = re.search(r"(\d+)", seats_text)
+    return int(m.group(1)) if m else 0
+
+
+def load_notify_config(path: str) -> dict:
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def rule_matches(rule: dict, day: DayResult, train: TrainResult) -> bool:
+    """Check a single rule dict against one train on one day."""
+    # Weekday filter
+    weekdays = rule.get("weekdays") or []
+    if weekdays:
+        allowed = {_WEEKDAY_NAMES[w.lower()] for w in weekdays if w.lower() in _WEEKDAY_NAMES}
+        if day.date.weekday() not in allowed:
+            return False
+
+    # Time window filter (compares against departure time, e.g. "17:42")
+    try:
+        dep = datetime.strptime(train.dep_time, "%H:%M").time()
+    except ValueError:
+        return False  # can't evaluate a time condition without a parseable time
+
+    after  = _parse_hhmm(rule.get("after"))
+    before = _parse_hhmm(rule.get("before"))
+    if after and dep < after:
+        return False
+    if before and dep > before:
+        return False
+
+    # Station filters (case-insensitive substring match)
+    if rule.get("origin") and rule["origin"].lower() not in train.origin.lower():
+        return False
+    if rule.get("destination") and rule["destination"].lower() not in train.dest.lower():
+        return False
+
+    # Seat count filter
+    seats = _extract_seat_count(train.seats)
+    min_seats = rule.get("min_seats", 1)
+    if seats < min_seats:
+        return False
+
+    return True
+
+
+def find_matches(
+    days: list[DayResult], rules: list[dict]
+) -> list[tuple[dict, DayResult, TrainResult]]:
+    """Return every (rule, day, train) combination that satisfies a rule."""
+    matches = []
+    for day in days:
+        for train in day.trains:
+            for rule in rules:
+                if rule_matches(rule, day, train):
+                    matches.append((rule, day, train))
+    return matches
+
+
+def send_notification_email(
+    email_cfg: dict, matches: list[tuple[dict, DayResult, TrainResult]]
+) -> None:
+    """
+    Send one summary email listing every match found this run.
+    SMTP username/password are read from environment variables
+    (SNCF_SMTP_USER / SNCF_SMTP_PASS), never from the config file.
+    """
+    if not matches:
+        return
+
+    smtp_user = os.environ.get("SNCF_SMTP_USER")
+    smtp_pass = os.environ.get("SNCF_SMTP_PASS")
+    if not smtp_user or not smtp_pass:
+        print("⚠️  SNCF_SMTP_USER / SNCF_SMTP_PASS not set — skipping email notification.")
+        return
+
+    lines = [f"{len(matches)} matching train(s) found:\n"]
+    for rule, day, train in matches:
+        lines.append(
+            f"  [{rule.get('name', 'unnamed rule')}] "
+            f"{day.date.isoformat()} ({day.date.strftime('%A')})  "
+            f"{train.number} {train.type}  "
+            f"{train.dep_time} {train.origin} → {train.arr_time} {train.dest}  "
+            f"({train.seats})"
+        )
+    body = "\n".join(lines)
+
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = f"SNCF Max Planner: {len(matches)} train(s) matched your conditions"
+    msg["From"] = email_cfg.get("from", smtp_user)
+    msg["To"] = email_cfg["to"]
+
+    host = email_cfg.get("smtp_host", "smtp.gmail.com")
+    port = int(email_cfg.get("smtp_port", 587))
+    use_tls = email_cfg.get("use_tls", True)
+
+    try:
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            if use_tls:
+                server.starttls()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(msg["From"], [email_cfg["to"]], msg.as_string())
+        print(f"📧  Notification email sent to {email_cfg['to']}.")
+    except Exception as exc:
+        print(f"⚠️  Failed to send notification email: {exc}")
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
@@ -437,10 +624,22 @@ def main() -> None:
         action="store_true",
         help="Lancer Chrome en mode headless (sans fenêtre visible)",
     )
+    parser.add_argument(
+        "--notify-config",
+        default=None,
+        help="Chemin vers un fichier TOML de règles de notification par email "
+             "(voir la doc en tête du fichier pour le format).",
+    )
     args = parser.parse_args()
 
     print(f"\n🚆  MAX PLANNER Scraper")
     print(f"    {args.origin}  →  {args.destination}  ·  départ aujourd'hui\n")
+
+    notify_cfg = None
+    if args.notify_config:
+        notify_cfg = load_notify_config(args.notify_config)
+        n_rules = len(notify_cfg.get("rules", []))
+        print(f"🔔  {n_rules} règle(s) de notification chargée(s) depuis {args.notify_config}\n")
 
     driver = build_driver(headless=args.headless)
     try:
@@ -460,6 +659,12 @@ def main() -> None:
             print(f"  [{i}/{len(available)}]  {day.date.isoformat()}  ({day.availability})", end=" … ")
             day.trains = click_day_and_get_trains(driver, day.date)
             print(f"{len(day.trains)} train(s)")
+
+        # ── 4. Check notification rules and email if anything matches ──────
+        if notify_cfg:
+            matches = find_matches(available, notify_cfg.get("rules", []))
+            print(f"\n🔍  {len(matches)} train(s) matched your notification rules.")
+            send_notification_email(notify_cfg["email"], matches)
 
     finally:
         driver.quit()
