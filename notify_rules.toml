@@ -1,0 +1,34 @@
+# Copy this file to notify_rules.toml and edit it — no code changes needed.
+#
+# Credentials (SMTP username/password) are NOT set here. They come from
+# environment variables instead, so they never sit in a file on disk:
+#
+#   export SNCF_SMTP_USER="you@gmail.com"
+#   export SNCF_SMTP_PASS="your-16-char-app-password"
+
+[email]
+to = "parent.benjamin11@gmail.com"
+from = "parent.benjamin11@gmail.com"
+smtp_host = "smtp.gmail.com"   # smtp.office365.com for Outlook, etc.
+smtp_port = 587
+use_tls = true
+
+# Add as many [[rules]] blocks as you like. A train that matches ANY one
+# of them triggers an email. Each block is fully independent.
+
+[[rules]]
+name = "Friday evening Paris -> Metz"
+weekdays = ["friday"]
+after = "17:00"
+origin = "PARIS EST"
+destination = "METZ"
+min_seats = 1
+
+[[rules]]
+name = "Sundays afternoon"
+weekdays = ["sunday"]
+origin = "METZ"
+destination = "PARIS EST"
+min_seats = 1
+after = "13:00"
+before = "23:59"

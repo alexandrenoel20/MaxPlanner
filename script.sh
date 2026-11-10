@@ -1,0 +1,1 @@
+uv run max_planner_scraper.py -- --notify-config notify_rules.toml
