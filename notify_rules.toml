@@ -27,9 +27,10 @@ destination = "METZ"
 # of them triggers an email. Each block is fully independent.
 
 [[rules]]
-name = "Friday evening Paris -> Metz"
+name = "Friday afternoon Paris -> Metz"
 weekdays = ["friday"]
-after = "17:00"
+after = "13:00"
+before = "23:59"
 origin = "PARIS EST"
 destination = "METZ"
 min_seats = 1
