@@ -54,6 +54,7 @@ import argparse
 import os
 import re
 import smtplib
+import sys
 import time
 import tomllib
 from dataclasses import dataclass, field
@@ -228,15 +229,35 @@ def submit_form(driver: webdriver.Chrome, origin: str, destination: str) -> None
     """
     driver.get(URL)
 
+    # The SPA (behind a DataDome check) can take ~10s before the form exists.
+    # Wait for the form FIRST: the cookie banner is rendered by the app too, so
+    # looking for it before the app has loaded just times out and leaves the
+    # banner covering the form afterwards.
+    try:
+        WebDriverWait(driver, 40).until(
+            lambda d: len(d.find_elements(By.CSS_SELECTOR, 'input[role="combobox"]')) >= 2
+        )
+    except TimeoutException:
+        if "captcha-delivery" in driver.page_source:
+            raise RuntimeError(
+                "Blocked by the site's bot protection (DataDome). Headless mode is "
+                "always blocked; run without --headless, and avoid running too often."
+            )
+        raise
+
     # Dismiss the cookie/info banner if present
     try:
-        banner_btn = WebDriverWait(driver, 6).until(
+        banner_btn = WebDriverWait(driver, 8).until(
             EC.element_to_be_clickable(
                 (By.XPATH, '//*[contains(text(),"Continuer sans accepter")]')
             )
         )
-        banner_btn.click()
-        time.sleep(0.5)
+        driver.execute_script("arguments[0].click();", banner_btn)
+        WebDriverWait(driver, 5).until(
+            EC.invisibility_of_element_located(
+                (By.XPATH, '//*[contains(text(),"Continuer sans accepter")]')
+            )
+        )
     except TimeoutException:
         pass  # No banner
 
@@ -319,44 +340,139 @@ def _cell_availability(aria_label: str, cell_text: str) -> str:
     return "❓"
 
 
+# While a day's availability is still being fetched, its cell shows this text
+# instead of the availability wording.
+_LOADING_TEXT = "Chargement en cours"
+
+
+def _is_outside_month(cell) -> bool:
+    """Greyed-out days of the previous/next month shown to fill the grid."""
+    return "outside-month" in (cell.get_attribute("class") or "")
+
+
+def wait_calendar_loaded(driver: webdriver.Chrome, timeout: int = 20) -> bool:
+    """
+    Wait until no calendar cell says "Chargement en cours" any more.
+    The grid appears immediately but each day's availability arrives a few
+    seconds later; reading too early yields unknown (❓) availabilities.
+    """
+    def _done(drv):
+        cells = drv.find_elements(By.CSS_SELECTOR, '[role="gridcell"]')
+        if not cells:
+            return False
+        try:
+            return all(_LOADING_TEXT not in c.text for c in cells)
+        except StaleElementReferenceException:
+            return False
+
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=0.3).until(_done)
+        return True
+    except TimeoutException:
+        return False
+
+
+def _visible_month(driver: webdriver.Chrome) -> tuple[int, int] | None:
+    """(year, month) currently displayed, deduced from the in-month cells."""
+    try:
+        for cell in driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]'):
+            if _is_outside_month(cell):
+                continue
+            d = _parse_cell_date(cell.get_attribute("aria-label") or "")
+            if d:
+                return d.year, d.month
+    except StaleElementReferenceException:
+        pass
+    return None
+
+
+def go_to_month(driver: webdriver.Chrome, year: int, month: int) -> bool:
+    """
+    Navigate the calendar with the "Mois précédent"/"Mois suivant" arrows
+    until it shows (year, month). Returns False if it cannot get there.
+
+    Clicking a greyed-out day of another month only switches the view — it does
+    NOT select that day — so days must always be clicked from their own month.
+    """
+    for _ in range(4):
+        current = _visible_month(driver)
+        if current is None:
+            return False
+        if current == (year, month):
+            return True
+        label = "Mois suivant" if (year, month) > current else "Mois précédent"
+        try:
+            btn = driver.find_element(By.CSS_SELECTOR, f'button[aria-label="{label}"]')
+        except NoSuchElementException:
+            return False
+        if not btn.is_enabled():
+            return False
+        driver.execute_script("arguments[0].click();", btn)
+        try:
+            WebDriverWait(driver, 8).until(lambda d: _visible_month(d) not in (None, current))
+        except TimeoutException:
+            return False
+        wait_calendar_loaded(driver)
+    return False
+
+
 def read_calendar(driver: webdriver.Chrome, debug: bool = False) -> list[DayResult]:
     """
-    Read all visible gridcells in the calendar and return a DayResult per day.
-    Only days that are selectable (i.e. not "Not available") are included.
+    Read the availability of every day of the 30-day window and return one
+    DayResult per day (non-selectable days get availability "–").
+
+    The window usually spans two calendar months, so after reading the
+    current month this moves to the next one, until a month ends with an
+    unavailable day. Greyed-out cells of neighbouring months are ignored here:
+    they are read from their own month's view.
 
     With debug=True, prints every cell's raw aria-label alongside what we
     parsed from it, so you can spot a format mismatch immediately instead of
     a day silently disappearing.
     """
-    cells = driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]')
-    results: list[DayResult] = []
+    results: dict[date, DayResult] = {}
     unparsed = 0
 
-    for cell in cells:
-        try:
-            aria = cell.get_attribute("aria-label") or ""
-            text = cell.text
-        except StaleElementReferenceException:
-            continue
+    for _ in range(3):  # 30 days never span more than 2 months; 3 is a safety margin
+        if not wait_calendar_loaded(driver):
+            print("    ⚠️  Le calendrier n'a pas fini de charger — disponibilités incomplètes.")
 
-        day = _parse_cell_date(aria)
-        if day is None:
-            unparsed += 1
+        last_in_month: DayResult | None = None
+        for cell in driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]'):
+            try:
+                if _is_outside_month(cell):
+                    continue
+                aria = cell.get_attribute("aria-label") or ""
+                text = cell.text
+            except StaleElementReferenceException:
+                continue
+
+            day = _parse_cell_date(aria)
+            if day is None:
+                unparsed += 1
+                if debug:
+                    print(f"    [debug] ⚠️  could not parse a date from aria-label: {aria!r}")
+                continue
+
+            avail = _cell_availability(aria, text)
             if debug:
-                print(f"    [debug] ⚠️  could not parse a date from aria-label: {aria!r}")
-            continue
+                print(f"    [debug] {day.isoformat()}  avail={avail!r}  aria={aria!r}  text={text!r}")
+            results[day] = DayResult(date=day, availability=avail)
+            if last_in_month is None or day > last_in_month.date:
+                last_in_month = results[day]
 
-        avail = _cell_availability(aria, text)
-        if debug:
-            print(f"    [debug] {day.isoformat()}  avail={avail!r}  aria={aria!r}")
-        results.append(DayResult(date=day, availability=avail))
+        # The window ended inside this month -> nothing more to read.
+        if last_in_month is None or last_in_month.availability == "–":
+            break
+        nxt = last_in_month.date.replace(day=28)
+        nxt = date(nxt.year + (nxt.month == 12), nxt.month % 12 + 1, 1)
+        if not go_to_month(driver, nxt.year, nxt.month):
+            break
 
     if debug and unparsed:
         print(f"    [debug] {unparsed} gridcell(s) had no parseable date — see warnings above.")
 
-    # Sort by date
-    results.sort(key=lambda r: r.date)
-    return results
+    return sorted(results.values(), key=lambda r: r.date)
 
 
 # ── Train detail scraping ──────────────────────────────────────────────────────
@@ -389,95 +505,109 @@ def _parse_train_row(raw_text: str) -> TrainResult | None:
     )
 
 
-def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainResult]:
+def _panel_date(driver: webdriver.Chrome) -> date | None:
+    """
+    Date shown in the train panel header, e.g. "Mercredi 02 Décembre 2026".
+    Note the capitalised month and zero-padded day: it does not match the
+    calendar's aria-label format, so it is parsed rather than string-compared.
+    """
+    try:
+        for el in driver.find_elements(By.CSS_SELECTOR, "time"):
+            d = _parse_cell_date(el.text or "")
+            if d:
+                return d
+    except StaleElementReferenceException:
+        pass
+    return None
+
+
+def _read_cards(driver: webdriver.Chrome) -> list[str]:
+    texts = []
+    for span in driver.find_elements(By.CSS_SELECTOR, '[class*="trainNumber"]'):
+        try:
+            texts.append(span.find_element(By.XPATH, "..").text)
+        except (StaleElementReferenceException, NoSuchElementException):
+            continue
+    return texts
+
+
+def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainResult] | None:
     """
     Click the calendar cell for `day` and scrape the resulting train list.
-    Returns an empty list if the day has no trains or click fails.
+
+    Returns [] when the site says no MAX seat is left that day, and None when
+    the result could not be verified (cell missing, panel never switched to
+    that day, …). None must never be read as "no trains": that is how stale
+    data from the previously shown day used to leak into the results.
 
     Strategy:
-      1. Click the cell.
-      2. Wait for the <time> element to reflect the clicked day — this confirms
-         the detail panel has refreshed and avoids reading stale data.
-      3. Check immediately for the "no seats" alert (cheap, ~0s on empty days).
-      4. Only then wait for trainNumber elements (only on days with trains).
+      1. Show the day's own month (clicking a greyed-out day of another
+         month only switches the view, it does not select the day).
+      2. Click the cell and wait until the panel header shows that exact date.
+      3. Wait for either the "no seats" alert or the train cards.
+      4. Read the cards until two consecutive reads agree (fully rendered).
     """
-    # Build the French date fragment used inside aria-labels, e.g. "14 septembre 2026"
+    if not go_to_month(driver, day.year, day.month):
+        return None
+
     _month_fr = {v: k for k, v in _FR_MONTHS.items()}
     target_fragment = f"{day.day} {_month_fr[day.month]} {day.year}"
 
-    cells = driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]')
-    cell  = None
-    for c in cells:
-        label = c.get_attribute("aria-label") or ""
-        if target_fragment in label and "Not available" not in label:
-            cell = c
-            break
-
-    if cell is None:
-        return []
-
-    try:
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", cell)
-        driver.execute_script("arguments[0].click();", cell)
-    except (ElementClickInterceptedException, StaleElementReferenceException):
-        return []
-
-    # Wait until the detail panel's <time> element shows the day we just clicked.
-    # This guarantees the panel has refreshed before we inspect it.
-    # French long date format: "dimanche 13 septembre 2026"  (weekday + our fragment)
-    try:
-        WebDriverWait(driver, 5).until(
-            EC.text_to_be_present_in_element(
-                (By.CSS_SELECTOR, "time"),
-                target_fragment,
-            )
-        )
-    except TimeoutException:
-        # Diagnose: log what the time element actually contains
+    cell = None
+    for c in driver.find_elements(By.CSS_SELECTOR, '[role="gridcell"]'):
         try:
-            actual = driver.find_element(By.CSS_SELECTOR, "time").text
-        except NoSuchElementException:
-            actual = "<not found>"
-        # Fallback: if the panel exists at all, continue rather than skip
-        if actual == "<not found>":
-            return []
-        # Panel is showing a different day — the click may not have registered
+            label = c.get_attribute("aria-label") or ""
+            if (_parse_cell_date(label) == day and "Not available" not in label
+                    and not _is_outside_month(c)):
+                cell = c
+                break
+        except StaleElementReferenceException:
+            continue
+    if cell is None:
+        return None
 
-    # Wait for whichever appears first: the "no seats" alert, or the first
-    # train card. This replaces a racy "check-once-then-wait-15s" pattern
-    # that, if the alert rendered a moment late, wasted a full 15 seconds
-    # per empty day waiting for train cards that were never coming.
+    if _panel_date(driver) != day:
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", cell)
+            driver.execute_script("arguments[0].click();", cell)
+        except (ElementClickInterceptedException, StaleElementReferenceException):
+            return None
+        try:
+            WebDriverWait(driver, 10, poll_frequency=0.2).until(lambda d: _panel_date(d) == day)
+        except TimeoutException:
+            print(f"(⚠️ panneau resté sur {_panel_date(driver)}, attendu {target_fragment})", end=" ")
+            return None
+
     def _alert_or_trains(drv):
-        alerts = drv.find_elements(By.CSS_SELECTOR, '[role="alert"] p')
-        if alerts and "Aucune place MAX" in (alerts[0].text or ""):
-            return "empty"
+        for p in drv.find_elements(By.CSS_SELECTOR, '[role="alert"] p'):
+            if "Aucune place MAX" in (p.text or ""):
+                return "empty"
         if drv.find_elements(By.CSS_SELECTOR, '[class*="trainNumber"]'):
             return "trains"
         return False
 
     try:
-        outcome = WebDriverWait(driver, 8).until(_alert_or_trains)
-    except TimeoutException:
-        return []
+        outcome = WebDriverWait(driver, 8, poll_frequency=0.2).until(_alert_or_trains)
+    except (TimeoutException, StaleElementReferenceException):
+        return None
 
     if outcome == "empty":
         return []
 
-    time.sleep(0.2)  # let all cards finish rendering
+    # Re-read until the list stops changing, so a half-rendered list
+    # (or the tail of the previous day's list) is never returned.
+    previous = None
+    for _ in range(10):
+        current = _read_cards(driver)
+        if current == previous:
+            break
+        previous = current
+        time.sleep(0.3)
 
-    # Each train card: parent <div class="…-row"> of a trainNumber span
-    train_spans = driver.find_elements(By.CSS_SELECTOR, '[class*="trainNumber"]')
-    trains: list[TrainResult] = []
-    for span in train_spans:
-        try:
-            card = span.find_element(By.XPATH, "..")
-            t    = _parse_train_row(card.text)
-            if t:
-                trains.append(t)
-        except (StaleElementReferenceException, NoSuchElementException):
-            continue
+    if _panel_date(driver) != day:
+        return None
 
-    return trains
+    return [t for t in (_parse_train_row(txt) for txt in previous or []) if t]
 
 
 # ── Notification rules ──────────────────────────────────────────────────────────
@@ -647,9 +777,40 @@ def send_notification_email(
         print(f"⚠️  Failed to send notification email: {exc}")
 
 
+# ── Output ─────────────────────────────────────────────────────────────────────
+
+def print_results(days: list[DayResult], failed: list[DayResult]) -> None:
+    """Print every train with MAX seats, grouped by day."""
+    failed_dates = {d.date for d in failed}
+    print("\n" + "═" * 78)
+    for day in days:
+        header = f"{day.date.strftime('%a %d/%m/%Y')}  {day.availability}"
+        if day.date in failed_dates:
+            print(f"{header}  ⚠️  impossible de lire les trains de ce jour")
+            continue
+        if not day.trains:
+            print(f"{header}  — aucune place MAX")
+            continue
+        print(header)
+        for t in day.trains:
+            print(f"    {t.dep_time} {t.origin:<14} → {t.arr_time} {t.dest:<14} "
+                  f"{t.type:<10} n°{t.number:<6} {t.seats}")
+    print("═" * 78)
+    if failed:
+        print(f"⚠️  {len(failed)} jour(s) non vérifié(s) : "
+              + ", ".join(d.date.isoformat() for d in failed))
+
+
 # ── Main ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
+    # Emojis in the output crash on Windows when stdout is redirected (cp1252).
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except AttributeError:
+            pass
+
     parser = argparse.ArgumentParser(
         description="Scrape les disponibilités MAX JEUNE TGV INOUI via Selenium"
     )
@@ -705,10 +866,20 @@ def main() -> None:
         print(f"    {len(days)} jours trouvés, {len(available)} disponibles.\n")
 
         # ── 3. Click each available day to get train details ───────────────
+        failed: list[DayResult] = []
         for i, day in enumerate(available, 1):
-            print(f"  [{i}/{len(available)}]  {day.date.isoformat()}  ({day.availability})", end=" … ")
-            day.trains = click_day_and_get_trains(driver, day.date)
-            print(f"{len(day.trains)} train(s)")
+            print(f"  [{i}/{len(available)}]  {day.date.isoformat()}  ({day.availability})", end=" … ", flush=True)
+            trains = click_day_and_get_trains(driver, day.date)
+            if trains is None:  # one retry: transient render/click issues happen
+                trains = click_day_and_get_trains(driver, day.date)
+            if trains is None:
+                failed.append(day)
+                print("⚠️  non vérifié")
+            else:
+                day.trains = trains
+                print(f"{len(trains)} train(s)")
+
+        print_results(available, failed)
 
         # ── 4. Check notification rules and email if anything matches ──────
         if notify_cfg:
