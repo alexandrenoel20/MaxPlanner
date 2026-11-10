@@ -733,8 +733,15 @@ def build_report(
     status marker so the email can be triaged from the inbox:
       ✅ trains matched · ❌ nothing matched · ⚠️ the run failed (result unknown)
     """
+    # A train matching several rules must only be listed once.
+    trains: dict[tuple, tuple[date, TrainResult]] = {}
+    for _, day, train in matches:
+        key = (day.date, train.dep_time, train.origin, train.dest, train.number)
+        trains.setdefault(key, (day.date, train))
+    trains_sorted = sorted(trains.values(), key=lambda dt: (dt[0], dt[1].dep_time))
+
     today = date.today().strftime("%d/%m")
-    n = len(matches)
+    n = len(trains_sorted)
     if n:
         subject = f"✅ MAX Planner {today} : {n} train(s) disponible(s)"
     elif errors:
@@ -744,24 +751,22 @@ def build_report(
     if n and errors:
         subject += f" (+ {len(errors)} erreur(s))"
 
-    lines = ["Trajets vérifiés : " + " ; ".join(f"{o} → {d}" for o, d in routes), ""]
-    if matches:
-        lines.append(f"{n} train(s) correspondant à vos règles :")
-        for rule, day, train in sorted(matches, key=lambda m: (m[1].date, m[2].dep_time)):
-            lines.append(
-                f"  • {_FR_DAYS[day.date.weekday()]} {day.date:%d/%m/%Y}  {train.dep_time} {train.origin} → "
-                f"{train.arr_time} {train.dest}  {train.type} n°{train.number}  "
-                f"({train.seats})  [{rule.get('name', 'règle sans nom')}]"
-            )
-    elif not errors:
-        lines.append("Aucun train ne correspond à vos règles aujourd'hui.")
+    # One line per train: "ven. 13/11/2026   17:20   PARIS EST → METZ",
+    # with a blank line between days so each day reads as a block.
+    lines: list[str] = []
+    previous_day = None
+    for day, t in trains_sorted:
+        if previous_day is not None and day != previous_day:
+            lines.append("")
+        lines.append(f"{_FR_DAYS[day.weekday()]} {day:%d/%m/%Y}   {t.dep_time}   {t.origin} → {t.dest}")
+        previous_day = day
+    if not trains_sorted and not errors:
+        lines.append("Aucun train disponible.")
     if errors:
-        lines += ["", "⚠️ Erreurs (résultat incomplet pour ces trajets) :"]
-        lines += [f"  • {e}" for e in errors]
+        lines += ["", "⚠️ Vérification incomplète :"] + [f"  {e}" for e in errors]
     if unverified:
         lines += ["", "⚠️ Jours non vérifiés : " + ", ".join(unverified)]
-    lines += ["", "Réserver : " + URL]
-    return subject, "\n".join(lines)
+    return subject, "\n".join(lines).strip()
 
 
 def send_report_email(email_cfg: dict, subject: str, body: str) -> bool:
