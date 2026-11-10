@@ -777,6 +777,24 @@ def send_notification_email(
         print(f"⚠️  Failed to send notification email: {exc}")
 
 
+def load_dotenv(path: str) -> None:
+    """
+    Minimal .env reader (no extra dependency): lines like KEY=value or
+    KEY = "value". Variables already set in the environment take precedence.
+    """
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip().removeprefix("export ").strip()
+            value = value.strip().strip('"').strip("'")
+            os.environ.setdefault(key, value)
+
+
 # ── Output ─────────────────────────────────────────────────────────────────────
 
 def print_results(days: list[DayResult], failed: list[DayResult]) -> None:
@@ -827,7 +845,8 @@ def main() -> None:
     parser.add_argument(
         "--headless",
         action="store_true",
-        help="Lancer Chrome en mode headless (sans fenêtre visible)",
+        help="Lancer Chrome en mode headless (sans fenêtre visible). Attention : "
+             "le site (DataDome) bloque systématiquement ce mode.",
     )
     parser.add_argument(
         "--notify-config",
@@ -848,6 +867,7 @@ def main() -> None:
 
     notify_cfg = None
     if args.notify_config:
+        load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
         notify_cfg = load_notify_config(args.notify_config)
         n_rules = len(notify_cfg.get("rules", []))
         print(f"🔔  {n_rules} règle(s) de notification chargée(s) depuis {args.notify_config}\n")
