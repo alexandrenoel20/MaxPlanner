@@ -13,6 +13,16 @@ smtp_host = "smtp.gmail.com"   # smtp.office365.com for Outlook, etc.
 smtp_port = 587
 use_tls = true
 
+# Routes checked on every run (all of them go into ONE report email).
+# --origin/--destination on the command line override this list.
+[[routes]]
+origin = "METZ"
+destination = "PARIS EST"
+
+[[routes]]
+origin = "PARIS EST"
+destination = "METZ"
+
 # Add as many [[rules]] blocks as you like. A train that matches ANY one
 # of them triggers an email. Each block is fully independent.
 

@@ -59,6 +59,7 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime
+from email.header import Header
 from email.mime.text import MIMEText
 
 from selenium import webdriver
@@ -91,6 +92,8 @@ AVAILABILITY_LABELS = {
 
 # How long to wait (seconds) for elements to appear after interactions
 DEFAULT_WAIT = 15
+
+_FR_DAYS = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]
 
 # Weekday name -> Python weekday() index (Monday=0 ... Sunday=6)
 _WEEKDAY_NAMES = {
@@ -719,22 +722,59 @@ def find_matches(
     return matches
 
 
-def send_notification_email(
-    email_cfg: dict, matches: list[tuple[dict, DayResult, TrainResult]]
-) -> None:
+def build_report(
+    routes: list[tuple[str, str]],
+    matches: list[tuple[dict, DayResult, TrainResult]],
+    errors: list[str],
+    unverified: list[str],
+) -> tuple[str, str]:
     """
-    Send one summary email listing every match found this run.
-    SMTP username/password are read from environment variables
-    (SNCF_SMTP_USER / SNCF_SMTP_PASS), never from the config file.
+    Build the (subject, body) of the run report. The subject starts with a
+    status marker so the email can be triaged from the inbox:
+      ✅ trains matched · ❌ nothing matched · ⚠️ the run failed (result unknown)
     """
-    if not matches:
-        return
+    today = date.today().strftime("%d/%m")
+    n = len(matches)
+    if n:
+        subject = f"✅ MAX Planner {today} : {n} train(s) disponible(s)"
+    elif errors:
+        subject = f"⚠️ MAX Planner {today} : échec de la vérification"
+    else:
+        subject = f"❌ MAX Planner {today} : aucun train disponible"
+    if n and errors:
+        subject += f" (+ {len(errors)} erreur(s))"
 
+    lines = ["Trajets vérifiés : " + " ; ".join(f"{o} → {d}" for o, d in routes), ""]
+    if matches:
+        lines.append(f"{n} train(s) correspondant à vos règles :")
+        for rule, day, train in sorted(matches, key=lambda m: (m[1].date, m[2].dep_time)):
+            lines.append(
+                f"  • {_FR_DAYS[day.date.weekday()]} {day.date:%d/%m/%Y}  {train.dep_time} {train.origin} → "
+                f"{train.arr_time} {train.dest}  {train.type} n°{train.number}  "
+                f"({train.seats})  [{rule.get('name', 'règle sans nom')}]"
+            )
+    elif not errors:
+        lines.append("Aucun train ne correspond à vos règles aujourd'hui.")
+    if errors:
+        lines += ["", "⚠️ Erreurs (résultat incomplet pour ces trajets) :"]
+        lines += [f"  • {e}" for e in errors]
+    if unverified:
+        lines += ["", "⚠️ Jours non vérifiés : " + ", ".join(unverified)]
+    lines += ["", "Réserver : " + URL]
+    return subject, "\n".join(lines)
+
+
+def send_report_email(email_cfg: dict, subject: str, body: str) -> bool:
+    """
+    Send the run report. SMTP username/password are read from environment
+    variables (SNCF_SMTP_USER / SNCF_SMTP_PASS), never from the config file.
+    Returns True if the email was sent.
+    """
     smtp_user = os.environ.get("SNCF_SMTP_USER")
     smtp_pass = os.environ.get("SNCF_SMTP_PASS")
     if not smtp_user or not smtp_pass:
         print("⚠️  SNCF_SMTP_USER / SNCF_SMTP_PASS not set — skipping email notification.")
-        return
+        return False
 
     # Masked sanity check — never prints the real secret, just confirms the
     # environment variables were actually picked up and roughly what shape
@@ -746,19 +786,8 @@ def send_notification_email(
         print("    [debug] ⚠️  SNCF_SMTP_PASS contains a space — Gmail app passwords are shown "
               "as 'abcd efgh ijkl mnop' but should be used WITHOUT the spaces.")
 
-    lines = [f"{len(matches)} matching train(s) found:\n"]
-    for rule, day, train in matches:
-        lines.append(
-            f"  [{rule.get('name', 'unnamed rule')}] "
-            f"{day.date.isoformat()} ({day.date.strftime('%A')})  "
-            f"{train.number} {train.type}  "
-            f"{train.dep_time} {train.origin} → {train.arr_time} {train.dest}  "
-            f"({train.seats})"
-        )
-    body = "\n".join(lines)
-
     msg = MIMEText(body, "plain", "utf-8")
-    msg["Subject"] = f"SNCF Max Planner: {len(matches)} train(s) matched your conditions"
+    msg["Subject"] = Header(subject, "utf-8")
     msg["From"] = email_cfg.get("from", smtp_user)
     msg["To"] = email_cfg["to"]
 
@@ -772,9 +801,11 @@ def send_notification_email(
                 server.starttls()
             server.login(smtp_user, smtp_pass)
             server.sendmail(msg["From"], [email_cfg["to"]], msg.as_string())
-        print(f"📧  Notification email sent to {email_cfg['to']}.")
+        print(f"📧  Email « {subject} » envoyé à {email_cfg['to']}.")
+        return True
     except Exception as exc:
         print(f"⚠️  Failed to send notification email: {exc}")
+        return False
 
 
 def load_dotenv(path: str) -> None:
@@ -834,13 +865,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--origin",
-        default="METZ",
-        help="Gare de départ (ex: 'METZ', 'LYON PART DIEU')",
+        default=None,
+        help="Gare de départ (ex: 'METZ'). Par défaut : les [[routes]] du fichier "
+             "--notify-config, sinon METZ.",
     )
     parser.add_argument(
         "--destination",
-        default="PARIS EST",
-        help="Gare d'arrivée (ex: 'PARIS EST', 'MARSEILLE SAINT CHARLES')",
+        default=None,
+        help="Gare d'arrivée (ex: 'PARIS EST'). Par défaut : les [[routes]] du "
+             "fichier --notify-config, sinon PARIS EST.",
     )
     parser.add_argument(
         "--headless",
@@ -862,28 +895,72 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    print(f"\n🚆  MAX PLANNER Scraper")
-    print(f"    {args.origin}  →  {args.destination}  ·  départ aujourd'hui\n")
+    print(f"\n🚆  MAX PLANNER Scraper  ·  {datetime.now():%d/%m/%Y %H:%M}")
 
     notify_cfg = None
     if args.notify_config:
         load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
         notify_cfg = load_notify_config(args.notify_config)
         n_rules = len(notify_cfg.get("rules", []))
-        print(f"🔔  {n_rules} règle(s) de notification chargée(s) depuis {args.notify_config}\n")
+        print(f"🔔  {n_rules} règle(s) de notification chargée(s) depuis {args.notify_config}")
 
-    driver = build_driver(headless=args.headless)
+    # Routes: --origin/--destination win; otherwise [[routes]] from the config;
+    # otherwise the historical default METZ -> PARIS EST.
+    if args.origin or args.destination:
+        routes = [(args.origin or "METZ", args.destination or "PARIS EST")]
+    elif notify_cfg and notify_cfg.get("routes"):
+        routes = [(r["origin"], r["destination"]) for r in notify_cfg["routes"]]
+    else:
+        routes = [("METZ", "PARIS EST")]
+
+    all_days: list[DayResult] = []
+    errors: list[str] = []
+    unverified: list[str] = []
+
+    for origin, destination in routes:
+        for attempt in (1, 2):  # one retry, e.g. network not ready right after boot
+            try:
+                available, failed = scrape_route(origin, destination, args.headless, args.debug)
+                all_days += available
+                unverified += [f"{d.date:%d/%m} ({origin} → {destination})" for d in failed]
+                break
+            except Exception as exc:
+                msg = f"{origin} → {destination} : {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                print(f"⚠️  Tentative {attempt}/2 échouée — {msg}")
+                if attempt == 2:
+                    errors.append(msg)
+                else:
+                    time.sleep(60)
+
+    exit_code = 1 if errors else 0
+    if notify_cfg:
+        matches = find_matches(all_days, notify_cfg.get("rules", []))
+        print(f"\n🔍  {len(matches)} train(s) matched your notification rules.")
+        subject, body = build_report(routes, matches, errors, unverified)
+        if not send_report_email(notify_cfg["email"], subject, body):
+            exit_code = 1
+    sys.exit(exit_code)
+
+
+def scrape_route(
+    origin: str, destination: str, headless: bool, debug: bool
+) -> tuple[list[DayResult], list[DayResult]]:
+    """Scrape one direction in a fresh browser. Returns (days, unverified days)."""
+    print(f"\n━━━  {origin}  →  {destination}  ·  départ aujourd'hui  ━━━\n")
+    driver = build_driver(headless=headless)
     try:
         # ── 1. Fill the form and wait for the calendar ─────────────────────
         print("🔄  Chargement de la page et saisie du formulaire …")
-        submit_form(driver, args.origin, args.destination)
+        submit_form(driver, origin, destination)
         print("✅  Calendrier chargé.\n")
 
         # ── 2. Read the 30-day calendar overview ───────────────────────────
         print("📅  Lecture du calendrier …")
-        days = read_calendar(driver, debug=args.debug)
+        days = read_calendar(driver, debug=debug)
         available = [d for d in days if d.availability != "–"]
-        print(f"    {len(days)} jours trouvés, {len(available)} disponibles.\n")
+        print(f"    {len(available)} jours dans la fenêtre de réservation.\n")
+        if not available:
+            raise RuntimeError("Calendrier vide — gare introuvable ou page modifiée ?")
 
         # ── 3. Click each available day to get train details ───────────────
         failed: list[DayResult] = []
@@ -900,13 +977,7 @@ def main() -> None:
                 print(f"{len(trains)} train(s)")
 
         print_results(available, failed)
-
-        # ── 4. Check notification rules and email if anything matches ──────
-        if notify_cfg:
-            matches = find_matches(available, notify_cfg.get("rules", []))
-            print(f"\n🔍  {len(matches)} train(s) matched your notification rules.")
-            send_notification_email(notify_cfg["email"], matches)
-
+        return available, failed
     finally:
         driver.quit()
 
