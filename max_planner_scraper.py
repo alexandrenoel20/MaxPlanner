@@ -122,7 +122,24 @@ class DayResult:
 
 # ── Browser setup ──────────────────────────────────────────────────────────────
 
-def build_driver(headless: bool) -> webdriver.Chrome:
+# Where the window goes when not shown: off-screen but NOT minimized. A minimized
+# (or hidden) page is paused by Chrome and the train panel stops refreshing
+# (0/30 days readable), while an off-screen window stays "visible" to the page.
+# Headless would be simpler but is always blocked by the site (DataDome).
+_OFFSCREEN_RECT = {"x": -10000, "y": 0, "width": 1600, "height": 1000}
+
+
+def ensure_page_visible(driver: webdriver.Chrome) -> None:
+    """Restore the window (off-screen) if it was minimized, e.g. from the taskbar."""
+    try:
+        if driver.execute_script("return document.visibilityState") == "hidden":
+            driver.set_window_rect(**_OFFSCREEN_RECT)
+            time.sleep(0.5)
+    except Exception:
+        pass
+
+
+def build_driver(headless: bool, show: bool = False) -> webdriver.Chrome:
     """
     Create and return a Chrome WebDriver.
     Selenium Manager (bundled with selenium) finds/downloads the matching
@@ -141,6 +158,9 @@ def build_driver(headless: bool) -> webdriver.Chrome:
     opts.add_argument("--lang=fr-FR")
 
     driver = webdriver.Chrome(options=opts)
+
+    if not show:
+        driver.set_window_rect(**_OFFSCREEN_RECT)
 
     # Mask navigator.webdriver to reduce bot detection
     driver.execute_cdp_cmd(
@@ -548,6 +568,7 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
       3. Wait for either the "no seats" alert or the train cards.
       4. Read the cards until two consecutive reads agree (fully rendered).
     """
+    ensure_page_visible(driver)
     if not go_to_month(driver, day.year, day.month):
         return None
 
@@ -879,6 +900,12 @@ def main() -> None:
              "fichier --notify-config, sinon PARIS EST.",
     )
     parser.add_argument(
+        "--show-browser",
+        action="store_true",
+        help="Garder la fenêtre Chrome visible à l'écran (par défaut elle est "
+             "placée hors de l'écran pour ne pas gêner ni être minimisée).",
+    )
+    parser.add_argument(
         "--headless",
         action="store_true",
         help="Lancer Chrome en mode headless (sans fenêtre visible). Attention : "
@@ -923,7 +950,7 @@ def main() -> None:
     for origin, destination in routes:
         for attempt in (1, 2):  # one retry, e.g. network not ready right after boot
             try:
-                available, failed = scrape_route(origin, destination, args.headless, args.debug)
+                available, failed = scrape_route(origin, destination, args.headless, args.debug, args.show_browser)
                 all_days += available
                 unverified += [f"{d.date:%d/%m} ({origin} → {destination})" for d in failed]
                 break
@@ -946,11 +973,11 @@ def main() -> None:
 
 
 def scrape_route(
-    origin: str, destination: str, headless: bool, debug: bool
+    origin: str, destination: str, headless: bool, debug: bool, show: bool = False
 ) -> tuple[list[DayResult], list[DayResult]]:
     """Scrape one direction in a fresh browser. Returns (days, unverified days)."""
     print(f"\n━━━  {origin}  →  {destination}  ·  départ aujourd'hui  ━━━\n")
-    driver = build_driver(headless=headless)
+    driver = build_driver(headless=headless, show=show)
     try:
         # ── 1. Fill the form and wait for the calendar ─────────────────────
         print("🔄  Chargement de la page et saisie du formulaire …")

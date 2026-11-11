@@ -89,12 +89,15 @@ uv run python max_planner_scraper.py --origin "METZ" --destination "PARIS EST" \
 | `--destination`   | see below    | Arrival station.                                                    |
 | `--headless`      | off          | Run Chrome without a window. **Blocked by the site's DataDome bot protection**, so it doesn't work in practice. |
 | `--notify-config` | none         | Path to a TOML rules file. When set, matching trains are emailed.    |
+| `--show-browser`  | off          | Keep the Chrome window on screen. By default it is placed off-screen. |
 | `--debug`         | off          | Print each calendar cell's raw `aria-label` and what was parsed from it. Useful when a day is missing. |
 
 Searches always start **today**. Without `--origin`/`--destination`, the script checks every
 `[[routes]]` entry in the config file (`METZ → PARIS EST` if there are none).
 
-Chrome opens a visible window: the site blocks headless browsers. A run takes about
+The site blocks headless browsers, so Chrome runs as a real window, placed **off-screen**.
+It can't be minimized (a minimized page is paused by Chrome, so no day could be read). If it
+is minimized anyway from the taskbar, the script puts it back off-screen. A run takes about
 1 minute. The output (in French) shows progress, then a table:
 
 ```
@@ -179,7 +182,7 @@ A Windows scheduled task named **MaxPlanner** runs `run_daily.cmd` **every day a
 
 - If the PC was off or you weren't logged in at 8:30, it runs as soon as possible afterwards
   (*"Start when available"*), once the network is up.
-- It only runs while you're logged in, because Chrome needs to open a visible window.
+- It only runs while you're logged in, because Chrome needs a real (off-screen) window.
 - Its console is hidden, so it can't be closed by accident. Closing it mid-run once left a
   stale webdriver-manager lock that blocked the next runs; the script now uses Selenium
   Manager, whose lock is released by Windows when a process dies.
