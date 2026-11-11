@@ -17,7 +17,7 @@ page.
 
 `max_planner_scraper.py` runs these steps:
 
-1. **Opens the page** in Chrome. `webdriver-manager` downloads a matching chromedriver
+1. **Opens the page** in Chrome. Selenium Manager (bundled with Selenium) provides a matching chromedriver
    automatically. The cookie banner is dismissed if one appears (*"Continuer sans
    accepter"*), and some basic automation fingerprints are hidden.
 2. **Fills the form**: departure station, arrival station (both MUI autocomplete fields,
@@ -60,7 +60,7 @@ page.
 - Python **3.13+** (the code uses `tomllib` and modern type hints)
 - [uv](https://docs.astral.sh/uv/)
 - Google Chrome installed
-- Dependencies: `selenium`, `webdriver-manager`
+- Dependency: `selenium`
 
 ```bash
 uv sync
@@ -180,6 +180,9 @@ A Windows scheduled task named **MaxPlanner** runs `run_daily.cmd` **every day a
 - If the PC was off or you weren't logged in at 8:30, it runs as soon as possible afterwards
   (*"Start when available"*), once the network is up.
 - It only runs while you're logged in, because Chrome needs to open a visible window.
+- Its console is hidden, so it can't be closed by accident. Closing it mid-run once left a
+  stale webdriver-manager lock that blocked the next runs; the script now uses Selenium
+  Manager, whose lock is released by Windows when a process dies.
 - It checks every `[[routes]]` entry in `notify_rules.toml` and sends **one** report email.
   The subject starts with ✅ (trains matched), ❌ (nothing matched) or ⚠️ (the check failed;
   a failed route is retried once after 1 minute).

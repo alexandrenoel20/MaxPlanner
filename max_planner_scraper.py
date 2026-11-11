@@ -25,7 +25,6 @@ minimum seats). See --notify-config below.
 Dependencies (managed by uv)
 -----------------------------
     selenium
-    webdriver-manager   ← downloads chromedriver automatically
 
 Usage
 -----
@@ -70,12 +69,10 @@ from selenium.common.exceptions import (
     TimeoutException,
 )
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from webdriver_manager.chrome import ChromeDriverManager
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -128,7 +125,9 @@ class DayResult:
 def build_driver(headless: bool) -> webdriver.Chrome:
     """
     Create and return a Chrome WebDriver.
-    webdriver-manager downloads the matching chromedriver automatically.
+    Selenium Manager (bundled with selenium) finds/downloads the matching
+    chromedriver. Unlike webdriver-manager, its cache lock is released by the
+    OS when a process dies, so an interrupted run cannot block later runs.
     """
     opts = Options()
     if headless:
@@ -141,8 +140,7 @@ def build_driver(headless: bool) -> webdriver.Chrome:
     opts.add_experimental_option("useAutomationExtension", False)
     opts.add_argument("--lang=fr-FR")
 
-    service = Service(ChromeDriverManager().install())
-    driver  = webdriver.Chrome(service=service, options=opts)
+    driver = webdriver.Chrome(options=opts)
 
     # Mask navigator.webdriver to reduce bot detection
     driver.execute_cdp_cmd(
