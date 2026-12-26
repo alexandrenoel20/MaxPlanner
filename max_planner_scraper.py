@@ -57,7 +57,7 @@ import sys
 import time
 import tomllib
 from dataclasses import dataclass, field
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from email.header import Header
 from email.mime.text import MIMEText
 
@@ -179,10 +179,21 @@ def wait_for(driver: webdriver.Chrome, by: str, selector: str, timeout: int = DE
     )
 
 
-def fill_autocomplete(driver: webdriver.Chrome, input_id: str, value: str) -> None:
+def _norm(text: str) -> str:
+    """Case- and spacing-insensitive form of a station or train type name."""
+    return " ".join(text.split()).casefold()
+
+
+def fill_autocomplete(
+    driver: webdriver.Chrome, input_id: str, value: str, exact: bool = False
+) -> None:
     """
     Type `value` into a MUI Autocomplete field, then click the first matching
     option from the dropdown.
+
+    With exact=True, click the option whose text is `value` (ignoring case and
+    spacing) instead, and raise RuntimeError if the site offers none: the first
+    suggestion is not always the station that was meant.
 
     The input IDs are dynamic (_r_5_ for departure, _r_a_ for arrival) — they
     are found via the aria-label on the surrounding combobox instead.
@@ -196,12 +207,52 @@ def fill_autocomplete(driver: webdriver.Chrome, input_id: str, value: str) -> No
         EC.presence_of_element_located((By.CSS_SELECTOR, '[role="listbox"] [role="option"]'))
     )
 
+    if exact:
+        _pick_exact_option(driver, inp, value)
+        return
+
     # Click the first option
     first_option = driver.find_element(By.CSS_SELECTOR, '[role="listbox"] [role="option"]')
     first_option.click()
 
     # Short pause for the field to register its value
     time.sleep(0.4)
+
+
+def _pick_exact_option(driver: webdriver.Chrome, inp, value: str) -> None:
+    """Click the suggestion named exactly `value`; raise RuntimeError if there is none."""
+    target = _norm(value)
+
+    def _options(drv) -> list:
+        return drv.find_elements(By.CSS_SELECTOR, '[role="listbox"] [role="option"]')
+
+    def _exact_option(drv):
+        # The list is refreshed while the site searches, so poll until the
+        # exact name shows up instead of reading the first list displayed.
+        try:
+            for option in _options(drv):
+                if _norm(option.text) == target:
+                    return option
+        except StaleElementReferenceException:
+            pass
+        return False
+
+    try:
+        option = WebDriverWait(driver, 8, poll_frequency=0.3).until(_exact_option)
+    except TimeoutException:
+        try:
+            offered = [o.text for o in _options(driver)]
+        except StaleElementReferenceException:
+            offered = []
+        raise RuntimeError(
+            f"Gare « {value} » absente des suggestions du site : {offered}"
+        ) from None
+    option.click()
+    time.sleep(0.4)
+
+    shown = inp.get_attribute("value") or ""
+    if _norm(shown) != target:
+        raise RuntimeError(f"Le champ affiche « {shown} » au lieu de « {value} »")
 
 
 def fill_date_today(driver: webdriver.Chrome) -> None:
@@ -243,10 +294,15 @@ def get_input_ids(driver: webdriver.Chrome) -> tuple[str, str]:
 
 # ── Form submission ────────────────────────────────────────────────────────────
 
-def submit_form(driver: webdriver.Chrome, origin: str, destination: str) -> None:
+def submit_form(
+    driver: webdriver.Chrome, origin: str, destination: str, exact_station: bool = False
+) -> None:
     """
     Fill the form (departure station, arrival station, today's date) and click
     "Rechercher". Waits until the results calendar appears.
+
+    exact_station: pick the station suggestions by exact name (see
+    fill_autocomplete) instead of taking the first one.
     """
     driver.get(URL)
 
@@ -286,10 +342,10 @@ def submit_form(driver: webdriver.Chrome, origin: str, destination: str) -> None
     dep_id, arr_id = get_input_ids(driver)
 
     print(f"  ✏️  Gare de départ   : {origin}")
-    fill_autocomplete(driver, dep_id, origin)
+    fill_autocomplete(driver, dep_id, origin, exact=exact_station)
 
     print(f"  ✏️  Gare d'arrivée   : {destination}")
-    fill_autocomplete(driver, arr_id, destination)
+    fill_autocomplete(driver, arr_id, destination, exact=exact_station)
 
     print(f"  ✏️  Départ le        : {date.today().strftime('%d/%m/%Y')}  (today)")
     fill_date_today(driver)
@@ -561,6 +617,47 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
     that day, …). None must never be read as "no trains": that is how stale
     data from the previously shown day used to leak into the results.
 
+    Cards that cannot be parsed are left out (see _open_day for the strategy).
+    """
+    cards = _open_day(driver, day)
+    if cards is None:
+        return None
+    return [t for t in (_parse_train_row(txt) for txt in cards) if t]
+
+
+def _no_seat_alert(driver: webdriver.Chrome) -> bool:
+    return any(
+        "Aucune place MAX" in (p.text or "")
+        for p in driver.find_elements(By.CSS_SELECTOR, '[role="alert"] p')
+    )
+
+
+def _empty_confirmed(driver: webdriver.Chrome, day: date) -> bool:
+    """
+    Read the "Aucune place MAX" alert again after a pause: right after a click
+    the site can still be showing the previous day's alert for a moment.
+    """
+    time.sleep(1.5)
+    try:
+        return (
+            _panel_date(driver) == day
+            and not driver.find_elements(By.CSS_SELECTOR, '[class*="trainNumber"]')
+            and _no_seat_alert(driver)
+        )
+    except StaleElementReferenceException:
+        return False
+
+
+def _open_day(driver: webdriver.Chrome, day: date, strict: bool = False) -> list[str] | None:
+    """
+    Click the calendar cell for `day` and return the raw text of its train
+    cards: [] when the site says no MAX seat is left, None when the result
+    could not be verified.
+
+    strict=True (history mode) adds two checks: the "no seats" alert is read
+    a second time before being believed, and a train list that empties
+    while it is being read is reported as unverified rather than [].
+
     Strategy:
       1. Show the day's own month (clicking a greyed-out day of another
          month only switches the view, it does not select the day).
@@ -614,7 +711,13 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
         return None
 
     if outcome == "empty":
-        return []
+        if not strict or _empty_confirmed(driver, day):
+            return []
+        # The alert did not hold: go on only if the day's trains are now shown.
+        if _panel_date(driver) != day or not driver.find_elements(
+            By.CSS_SELECTOR, '[class*="trainNumber"]'
+        ):
+            return None
 
     # Re-read until the list stops changing, so a half-rendered list
     # (or the tail of the previous day's list) is never returned.
@@ -628,8 +731,10 @@ def click_day_and_get_trains(driver: webdriver.Chrome, day: date) -> list[TrainR
 
     if _panel_date(driver) != day:
         return None
+    if strict and not previous:
+        return None
 
-    return [t for t in (_parse_train_row(txt) for txt in previous or []) if t]
+    return previous or []
 
 
 # ── Notification rules ──────────────────────────────────────────────────────────
@@ -850,6 +955,328 @@ def load_dotenv(path: str) -> None:
             os.environ.setdefault(key, value)
 
 
+# ── History mode (--historique) ────────────────────────────────────────────────
+#
+# Records the MAX JEUNE seats of fixed departure windows (historique_rules.toml)
+# instead of emailing matches. Only the days named in the rules are opened.
+
+STATUT_DISPONIBLE   = "Disponible"
+STATUT_AUCUNE_PLACE = "Aucune place"
+STATUT_NON_VERIFIE  = "Non vérifié"
+
+_JOURS_FR = {
+    "lundi": 0, "mardi": 1, "mercredi": 2, "jeudi": 3,
+    "vendredi": 4, "samedi": 5, "dimanche": 6,
+}
+_JOURS_FR_NOMS = {v: k for k, v in _JOURS_FR.items()}
+
+_TRAJET_TEXTES = ("nom", "depart_saisie", "arrivee_saisie", "depart_resultat", "arrivee_resultat")
+_TRAJET_CLES = set(_TRAJET_TEXTES) | {"jours", "de", "a", "types_exclus"}
+
+# Days the site lets you book, today included (today + 0 … today + 29).
+_FENETRE_JOURS = 30
+
+_HHMM_RE  = re.compile(r"\d{2}:\d{2}")
+_SEATS_RE = re.compile(r"(\d+) places? restantes?", re.IGNORECASE)
+
+
+class RulesError(ValueError):
+    """A mistake in the history rules file."""
+
+
+@dataclass
+class Trajet:
+    nom:              str
+    depart_saisie:    str
+    arrivee_saisie:   str
+    depart_resultat:  str
+    arrivee_resultat: str
+    jours:            set[int]     # Python weekday() numbers
+    de:               dtime
+    a:                dtime
+    types_exclus:     list[str]
+
+
+@dataclass
+class Ligne:
+    """
+    One row of the history. "Disponible": one train with seats.
+    "Aucune place" / "Non vérifié": the whole window of that day, no train.
+    """
+    date_voyage: date
+    trajet:      str
+    statut:      str
+    numero:      str | None = None
+    type:        str | None = None
+    depart:      str | None = None
+    arrivee:     str | None = None
+    places:      int | None = None
+
+
+def _heure_regle(value, where: str) -> dtime:
+    if isinstance(value, str) and _HHMM_RE.fullmatch(value.strip()):
+        h, m = map(int, value.strip().split(":"))
+        if h <= 23 and m <= 59:
+            return dtime(h, m)
+    raise RulesError(f"{where} : heure « {value} » invalide, format attendu \"HH:MM\" (ex. \"13:00\")")
+
+
+def load_historique_rules(path: str) -> list[Trajet]:
+    """Read and check the history rules; raise RulesError with a clear message."""
+    try:
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+    except FileNotFoundError:
+        raise RulesError("fichier introuvable") from None
+    except tomllib.TOMLDecodeError as exc:
+        raise RulesError(f"syntaxe TOML invalide : {exc}") from None
+
+    inconnues = set(cfg) - {"trajets"}
+    if inconnues:
+        raise RulesError(f"section(s) inconnue(s) : {', '.join(sorted(inconnues))}")
+    blocs = cfg.get("trajets")
+    if not isinstance(blocs, list) or not blocs:
+        raise RulesError("aucun bloc [[trajets]]")
+
+    trajets: list[Trajet] = []
+    for i, t in enumerate(blocs, 1):
+        where = f"trajet n°{i}"
+        if isinstance(t.get("nom"), str):
+            where += f" (« {t['nom']} »)"
+
+        inconnues = set(t) - _TRAJET_CLES
+        if inconnues:
+            raise RulesError(f"{where} : clé(s) inconnue(s) : {', '.join(sorted(inconnues))}")
+        for cle in _TRAJET_TEXTES:
+            if not isinstance(t.get(cle), str) or not t[cle].strip():
+                raise RulesError(f"{where} : « {cle} » manquant ou vide")
+
+        jours = t.get("jours")
+        if not isinstance(jours, list) or not jours:
+            raise RulesError(f"{where} : « jours » doit être une liste non vide, ex. [\"vendredi\"]")
+        numeros = set()
+        for j in jours:
+            if not isinstance(j, str) or j.strip().lower() not in _JOURS_FR:
+                raise RulesError(
+                    f"{where} : jour « {j} » inconnu (attendu : {', '.join(_JOURS_FR)})"
+                )
+            numeros.add(_JOURS_FR[j.strip().lower()])
+
+        for cle in ("de", "a"):
+            if cle not in t:
+                raise RulesError(f"{where} : « {cle} » manquant")
+        de = _heure_regle(t["de"], f"{where}, « de »")
+        a = _heure_regle(t["a"], f"{where}, « a »")
+        if de > a:
+            raise RulesError(f"{where} : « de » ({t['de']}) est après « a » ({t['a']})")
+
+        types = t.get("types_exclus", [])
+        if not isinstance(types, list) or not all(isinstance(x, str) for x in types):
+            raise RulesError(f"{where} : « types_exclus » doit être une liste de textes")
+
+        if any(x.nom == t["nom"] for x in trajets):
+            raise RulesError(f"{where} : nom déjà utilisé par un autre trajet")
+
+        trajets.append(Trajet(
+            nom=t["nom"], depart_saisie=t["depart_saisie"], arrivee_saisie=t["arrivee_saisie"],
+            depart_resultat=t["depart_resultat"], arrivee_resultat=t["arrivee_resultat"],
+            jours=numeros, de=de, a=a, types_exclus=types,
+        ))
+    return trajets
+
+
+def _creneau_commence(trajet: Trajet, now: datetime) -> bool:
+    """True if today is a day of the route and its window has already begun."""
+    return now.weekday() in trajet.jours and now.time() >= trajet.de
+
+
+def _dates_attendues(trajet: Trajet, now: datetime) -> list[date]:
+    """
+    The days of the route inside the booking window. Today is left out once
+    its window has begun: a train already gone would wrongly read as "no seat".
+    """
+    today = now.date()
+    days = [today + timedelta(days=i) for i in range(_FENETRE_JOURS)]
+    return [
+        d for d in days
+        if d.weekday() in trajet.jours and not (d == today and _creneau_commence(trajet, now))
+    ]
+
+
+def _parse_train_card_strict(raw_text: str) -> TrainResult | None:
+    """
+    Like _parse_train_row, but returns None unless the card has exactly the
+    expected 7 lines with a numeric train number, HH:MM times and a
+    "N places restantes" seat count, so a change on the site is noticed.
+    """
+    lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+    if len(lines) != 7:
+        return None
+    number, type_, dep, origin, arr, dest, seats = lines
+    if not (number.isdigit() and _HHMM_RE.fullmatch(dep) and _HHMM_RE.fullmatch(arr)
+            and _SEATS_RE.fullmatch(seats)):
+        return None
+    return TrainResult(number=number, type=type_, dep_time=dep, origin=origin,
+                       arr_time=arr, dest=dest, seats=seats)
+
+
+def _lignes_du_creneau(
+    trajet: Trajet, jour: date, cards: list[str]
+) -> tuple[list[Ligne], list[str]]:
+    """
+    Turn one day's train cards into history rows for the route's window.
+    Returns (rows, notes to print). A card that cannot be read, or a train of
+    the window at an unexpected station, makes the window "Non vérifié":
+    it is never reported as "Aucune place".
+    """
+    exclus = {_norm(x) for x in trajet.types_exclus}
+    lignes: list[Ligne] = []
+    notes: list[str] = []
+    douteux = False
+
+    for raw in cards:
+        t = _parse_train_card_strict(raw)
+        if t is None:
+            douteux = True
+            notes.append(f"⚠️  train au format inattendu : {raw!r}")
+            continue
+        h, m = map(int, t.dep_time.split(":"))
+        if not trajet.de <= dtime(h, m) <= trajet.a:
+            continue
+        label = f"{t.dep_time} {t.type} n°{t.number} ({t.origin} → {t.dest})"
+        if _norm(t.type) in exclus:
+            notes.append(f"exclu : {label}")
+            continue
+        if (_norm(t.origin) != _norm(trajet.depart_resultat)
+                or _norm(t.dest) != _norm(trajet.arrivee_resultat)):
+            douteux = True
+            notes.append(f"⚠️  gare inattendue : {label}")
+            continue
+        if any(l.numero == t.number and l.depart == t.dep_time for l in lignes):
+            continue
+        lignes.append(Ligne(
+            date_voyage=jour, trajet=trajet.nom, statut=STATUT_DISPONIBLE,
+            numero=t.number, type=t.type, depart=t.dep_time, arrivee=t.arr_time,
+            places=int(_SEATS_RE.fullmatch(t.seats).group(1)),
+        ))
+
+    if douteux:
+        lignes.append(Ligne(date_voyage=jour, trajet=trajet.nom, statut=STATUT_NON_VERIFIE))
+    elif not lignes:
+        lignes.append(Ligne(date_voyage=jour, trajet=trajet.nom, statut=STATUT_AUCUNE_PLACE))
+    return lignes, notes
+
+
+def releve_trajet(
+    trajet: Trajet, headless: bool, debug: bool, show: bool = False
+) -> list[Ligne]:
+    """Record one route in a fresh browser: one or more rows per expected day."""
+    now = datetime.now()
+    print(f"\n━━━  {trajet.nom}  ·  {trajet.de:%H:%M}-{trajet.a:%H:%M}  ━━━\n")
+    if _creneau_commence(trajet, now):
+        print(f"    Aujourd'hui ignoré : le créneau a commencé à {trajet.de:%H:%M}.")
+    attendues = _dates_attendues(trajet, now)
+    if not attendues:
+        return []
+
+    driver = build_driver(headless=headless, show=show)
+    try:
+        print("🔄  Chargement de la page et saisie du formulaire …")
+        submit_form(driver, trajet.depart_saisie, trajet.arrivee_saisie, exact_station=True)
+        print("✅  Calendrier chargé.\n")
+
+        print("📅  Lecture du calendrier …")
+        calendrier = {d.date: d for d in read_calendar(driver, debug=debug)}
+        if not any(d.availability != "–" for d in calendrier.values()):
+            raise RuntimeError("Calendrier vide — gare introuvable ou page modifiée ?")
+
+        lignes: list[Ligne] = []
+        for jour in attendues:
+            prefix = f"  {_JOURS_FR_NOMS[jour.weekday()]} {jour:%d/%m/%Y}"
+            cell = calendrier.get(jour)
+            if cell is None:
+                print(f"{prefix}  ⚠️  absent du calendrier — non vérifié")
+                lignes.append(Ligne(date_voyage=jour, trajet=trajet.nom, statut=STATUT_NON_VERIFIE))
+                continue
+            if cell.availability == "–":
+                print(f"{prefix}  –  non réservable sur le site, ignoré")
+                continue
+
+            print(f"{prefix}  ({cell.availability})", end=" … ", flush=True)
+            cards = _open_day(driver, jour, strict=True)
+            if cards is None:  # one retry: transient render/click issues happen
+                cards = _open_day(driver, jour, strict=True)
+            if cards is None:
+                print("⚠️  non vérifié")
+                lignes.append(Ligne(date_voyage=jour, trajet=trajet.nom, statut=STATUT_NON_VERIFIE))
+                continue
+
+            du_jour, notes = _lignes_du_creneau(trajet, jour, cards)
+            statuts = {l.statut for l in du_jour}
+            if STATUT_NON_VERIFIE in statuts:
+                print("⚠️  non vérifié")
+            elif STATUT_AUCUNE_PLACE in statuts:
+                print("aucune place dans le créneau")
+            else:
+                print(f"{len(du_jour)} train(s) dans le créneau")
+            for note in notes:
+                print(f"      {note}")
+            lignes += du_jour
+        return lignes
+    finally:
+        driver.quit()
+
+
+def print_lignes(lignes: list[Ligne]) -> None:
+    """Print the history rows of a run."""
+    print("\n" + "═" * 78)
+    for l in sorted(lignes, key=lambda l: (l.trajet, l.date_voyage, l.depart or "")):
+        head = f"{l.trajet:<18} {_JOURS_FR_NOMS[l.date_voyage.weekday()][:3]}. {l.date_voyage:%d/%m/%Y}"
+        if l.statut == STATUT_DISPONIBLE:
+            print(f"{head}  {l.depart} → {l.arrivee}  {l.type:<10} n°{l.numero:<6} "
+                  f"{l.places} place(s)")
+        else:
+            print(f"{head}  {l.statut}")
+    print("═" * 78)
+
+
+def run_historique(args: argparse.Namespace) -> int:
+    """The --historique mode. Returns the process exit code."""
+    try:
+        trajets = load_historique_rules(args.historique)
+    except RulesError as exc:
+        print(f"❌  {args.historique} : {exc}")
+        return 2
+    print(f"📋  {len(trajets)} trajet(s) chargé(s) depuis {args.historique}")
+
+    lignes: list[Ligne] = []
+    erreurs: list[str] = []
+    for trajet in trajets:
+        for attempt in (1, 2):  # one retry, e.g. network not ready right after boot
+            try:
+                lignes += releve_trajet(trajet, args.headless, args.debug, args.show_browser)
+                break
+            except Exception as exc:
+                msg = f"{trajet.nom} : {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                print(f"⚠️  Tentative {attempt}/2 échouée — {msg}")
+                if attempt == 2:
+                    erreurs.append(msg)
+                    lignes += [
+                        Ligne(date_voyage=d, trajet=trajet.nom, statut=STATUT_NON_VERIFIE)
+                        for d in _dates_attendues(trajet, datetime.now())
+                    ]
+                else:
+                    time.sleep(60)
+
+    print_lignes(lignes)
+    for msg in erreurs:
+        print(f"❌  {msg}")
+    non_verifies = sum(l.statut == STATUT_NON_VERIFIE for l in lignes)
+    if non_verifies:
+        print(f"⚠️  {non_verifies} créneau(x) non vérifié(s).")
+    return 1 if erreurs or non_verifies else 0
+
+
 # ── Output ─────────────────────────────────────────────────────────────────────
 
 def print_results(days: list[DayResult], failed: list[DayResult]) -> None:
@@ -923,9 +1350,22 @@ def main() -> None:
         help="Affiche l'aria-label brut de chaque case du calendrier et ce qui "
              "en a été extrait — utile pour diagnostiquer un jour manquant.",
     )
+    parser.add_argument(
+        "--historique",
+        default=None,
+        metavar="REGLES_TOML",
+        help="Mode historique : relève les places des créneaux du fichier "
+             "(ex. historique_rules.toml) au lieu d'envoyer un email.",
+    )
     args = parser.parse_args()
+    if args.historique and (args.origin or args.destination or args.notify_config):
+        parser.error("--historique ne se combine pas avec --origin, --destination "
+                     "ni --notify-config.")
 
     print(f"\n🚆  MAX PLANNER Scraper  ·  {datetime.now():%d/%m/%Y %H:%M}")
+
+    if args.historique:
+        sys.exit(run_historique(args))
 
     notify_cfg = None
     if args.notify_config:
