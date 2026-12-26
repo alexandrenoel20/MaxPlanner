@@ -12,3 +12,6 @@ wheels/
 # Secrets
 .env
 logs/
+
+# Seat history (--historique mode): stays on this PC
+data/
