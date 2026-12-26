@@ -1,0 +1,40 @@
+# Rules for the history mode:
+#   uv run python max_planner_scraper.py --historique historique_rules.toml
+#
+# Each [[trajets]] block is one route watched on given days and a departure
+# time window. Every train of that window is recorded, except the excluded types.
+#
+#   nom               Name of the route, shown in the history.
+#   depart_saisie     Station typed into the site's search form. The suggestion
+#   arrivee_saisie    with exactly this name is picked; if there is none, the
+#                     route is reported as failed ("Non vérifié").
+#   depart_resultat   Station names as the site shows them on the train cards.
+#   arrivee_resultat  A train of the window showing another station (and not
+#                     excluded by type) makes the day "Non vérifié".
+#   jours             French day names: lundi, mardi, mercredi, jeudi, vendredi,
+#                     samedi, dimanche.
+#   de / a            "HH:MM" bounds on the DEPARTURE time, both inclusive.
+#   types_exclus      Train types to ignore, as written on the cards
+#                     (e.g. "OUIGO Train Classique"). Optional.
+
+[[trajets]]
+nom              = "Rennes → Paris"
+depart_saisie    = "RENNES"
+arrivee_saisie   = "PARIS MONTPARNASSE 1 ET 2"
+depart_resultat  = "RENNES"
+arrivee_resultat = "PARIS - MONTPARNASSE - HALL 1 & 2"
+jours            = ["vendredi"]
+de               = "13:00"
+a                = "14:00"
+types_exclus     = ["OUIGO Train Classique"]
+
+[[trajets]]
+nom              = "Paris → Rennes"
+depart_saisie    = "PARIS MONTPARNASSE 1 ET 2"
+arrivee_saisie   = "RENNES"
+depart_resultat  = "PARIS - MONTPARNASSE - HALL 1 & 2"
+arrivee_resultat = "RENNES"
+jours            = ["lundi"]
+de               = "06:00"
+a                = "07:00"
+types_exclus     = ["OUIGO Train Classique"]
