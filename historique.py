@@ -16,12 +16,51 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import date, datetime, time as dtime
 from pathlib import Path
 
 DATA_DIR  = Path(__file__).resolve().parent / "data"
 DB_PATH   = DATA_DIR / "historique.sqlite"
 XLSX_PATH = DATA_DIR / "historique.xlsx"
+LOCK_PATH = DATA_DIR / "historique.lock"
+
+
+class ReleveEnCours(RuntimeError):
+    """Another run holds the lock."""
+
+
+@contextmanager
+def verrou(path: Path = LOCK_PATH):
+    """
+    Allow a single run at a time. The lock is held by the OS on an open file,
+    so it is released even if the process is killed: a crashed run can never
+    block the next ones (a plain "lock file exists" check could).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        raise ReleveEnCours() from None
+    try:
+        yield
+    finally:
+        try:
+            f.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        finally:
+            f.close()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS releves (
@@ -97,6 +136,12 @@ def terminer_releve(conn: sqlite3.Connection, releve_id: int, reussi: bool) -> N
             "UPDATE releves SET fin = ?, reussi = ? WHERE id = ?",
             (datetime.now().strftime(_FMT), int(reussi), releve_id),
         )
+
+
+def dernier_releve_reussi(conn: sqlite3.Connection) -> datetime | None:
+    """Start time of the last successful run, if any."""
+    row = conn.execute("SELECT MAX(debut) FROM releves WHERE reussi = 1").fetchone()
+    return datetime.strptime(row[0], _FMT) if row and row[0] else None
 
 
 def _hhmm(value: str | None) -> dtime | None:

@@ -1286,11 +1286,21 @@ def run_historique(args: argparse.Namespace) -> int:
     import historique
     from contextlib import closing
 
-    with closing(historique.connect()) as conn:
-        releve_id = historique.debuter_releve(conn, datetime.now())
-        lignes, erreurs = _releve_tous_trajets(trajets, args, conn, releve_id)
-        historique.terminer_releve(conn, releve_id, reussi=not erreurs)
-        historique.exporter_excel(conn)
+    try:
+        with historique.verrou(), closing(historique.connect()) as conn:
+            if args.skip_recent:
+                dernier = historique.dernier_releve_reussi(conn)
+                if dernier and datetime.now() - dernier < timedelta(hours=1):
+                    print(f"⏭️  Dernier relevé réussi à {dernier:%H:%M} (moins d'une heure) : "
+                          "relevé ignoré.")
+                    return 0
+            releve_id = historique.debuter_releve(conn, datetime.now())
+            lignes, erreurs = _releve_tous_trajets(trajets, args, conn, releve_id)
+            historique.terminer_releve(conn, releve_id, reussi=not erreurs)
+            historique.exporter_excel(conn)
+    except historique.ReleveEnCours:
+        print("⏭️  Un autre relevé est en cours : celui-ci est ignoré.")
+        return 0
 
     print_lignes(lignes)
     for msg in erreurs:
@@ -1381,10 +1391,18 @@ def main() -> None:
         help="Mode historique : relève les places des créneaux du fichier "
              "(ex. historique_rules.toml) au lieu d'envoyer un email.",
     )
+    parser.add_argument(
+        "--skip-recent",
+        action="store_true",
+        help="Avec --historique : ne rien faire si le dernier relevé réussi a "
+             "moins d'une heure (utilisé par la tâche planifiée).",
+    )
     args = parser.parse_args()
     if args.historique and (args.origin or args.destination or args.notify_config):
         parser.error("--historique ne se combine pas avec --origin, --destination "
                      "ni --notify-config.")
+    if args.skip_recent and not args.historique:
+        parser.error("--skip-recent ne s'utilise qu'avec --historique.")
 
     print(f"\n🚆  MAX PLANNER Scraper  ·  {datetime.now():%d/%m/%Y %H:%M}")
 
