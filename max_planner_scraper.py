@@ -1240,6 +1240,39 @@ def print_lignes(lignes: list[Ligne]) -> None:
     print("═" * 78)
 
 
+def _releve_tous_trajets(
+    trajets: list[Trajet], args: argparse.Namespace, conn, releve_id: int
+) -> tuple[list[Ligne], list[str]]:
+    """
+    Record every route, storing its rows as soon as it is done (a crash later
+    in the run does not lose them). A route that fails twice is stored as
+    "Non vérifié" on each of its expected days. Returns (rows, errors).
+    """
+    import historique
+
+    lignes: list[Ligne] = []
+    erreurs: list[str] = []
+    for trajet in trajets:
+        for attempt in (1, 2):  # one retry, e.g. network not ready right after boot
+            try:
+                du_trajet = releve_trajet(trajet, args.headless, args.debug, args.show_browser)
+                break
+            except Exception as exc:
+                msg = f"{trajet.nom} : {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+                print(f"⚠️  Tentative {attempt}/2 échouée — {msg}")
+                if attempt == 2:
+                    erreurs.append(msg)
+                    du_trajet = [
+                        Ligne(date_voyage=d, trajet=trajet.nom, statut=STATUT_NON_VERIFIE)
+                        for d in _dates_attendues(trajet, datetime.now())
+                    ]
+                else:
+                    time.sleep(60)
+        historique.ajouter_lignes(conn, releve_id, du_trajet)
+        lignes += du_trajet
+    return lignes, erreurs
+
+
 def run_historique(args: argparse.Namespace) -> int:
     """The --historique mode. Returns the process exit code."""
     try:
@@ -1249,24 +1282,15 @@ def run_historique(args: argparse.Namespace) -> int:
         return 2
     print(f"📋  {len(trajets)} trajet(s) chargé(s) depuis {args.historique}")
 
-    lignes: list[Ligne] = []
-    erreurs: list[str] = []
-    for trajet in trajets:
-        for attempt in (1, 2):  # one retry, e.g. network not ready right after boot
-            try:
-                lignes += releve_trajet(trajet, args.headless, args.debug, args.show_browser)
-                break
-            except Exception as exc:
-                msg = f"{trajet.nom} : {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-                print(f"⚠️  Tentative {attempt}/2 échouée — {msg}")
-                if attempt == 2:
-                    erreurs.append(msg)
-                    lignes += [
-                        Ligne(date_voyage=d, trajet=trajet.nom, statut=STATUT_NON_VERIFIE)
-                        for d in _dates_attendues(trajet, datetime.now())
-                    ]
-                else:
-                    time.sleep(60)
+    # Imported here so that the email mode does not depend on it.
+    import historique
+    from contextlib import closing
+
+    with closing(historique.connect()) as conn:
+        releve_id = historique.debuter_releve(conn, datetime.now())
+        lignes, erreurs = _releve_tous_trajets(trajets, args, conn, releve_id)
+        historique.terminer_releve(conn, releve_id, reussi=not erreurs)
+        historique.exporter_excel(conn)
 
     print_lignes(lignes)
     for msg in erreurs:
