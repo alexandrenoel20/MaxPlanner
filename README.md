@@ -60,6 +60,7 @@ page.
 | `historique.py`          | History mode: SQLite storage and Excel export.                   |
 | `run_historique.cmd`     | History mode launcher used by its scheduled task (logs to `logs/`). |
 | `creer_tache.ps1`        | Creates the history mode's Windows scheduled task (run once).    |
+| `arreter_tache.ps1`      | Stops and removes that scheduled task. The history is kept.      |
 | `data/`                  | History database and Excel file. Ignored by git.                 |
 | `pyproject.toml` / `uv.lock` | Project metadata and pinned dependencies (managed by `uv`).  |
 | `main.py`                | Placeholder left by `uv init`; not used.                          |
@@ -225,6 +226,7 @@ The provided `historique_rules.toml` watches:
 | Route                          | Day    | Departure     | Trains recorded             |
 |--------------------------------|--------|---------------|-----------------------------|
 | Rennes → Paris Montparnasse    | Friday | 13:00 – 14:00 | TGV INOUI and OUIGO         |
+| Paris Montparnasse → Rennes    | Sunday | 20:00 – 22:00 | TGV INOUI and OUIGO         |
 | Paris Montparnasse → Rennes    | Monday | 06:00 – 07:00 | TGV INOUI and OUIGO         |
 
 *OUIGO Train Classique* (Paris Austerlitz, about 4 h) is excluded. Every other train of the
@@ -257,7 +259,7 @@ types_exclus     = ["OUIGO Train Classique"]
 
 | Field | Meaning |
 |-------|---------|
-| `nom` | Route name, shown in the history. |
+| `nom` | Route name, shown in the history. Must be unique. Renaming a route does not rename the rows already recorded. |
 | `depart_saisie` / `arrivee_saisie` | Stations typed into the search form. The suggestion with **exactly** this name is picked; if the site offers none, the route fails instead of picking another station. |
 | `depart_resultat` / `arrivee_resultat` | Stations as the site writes them on the train cards (not the same spelling as in the form). |
 | `jours` | French day names: `lundi` … `dimanche`. |
@@ -276,7 +278,7 @@ updated by the next run.
 | Column | Content |
 |--------|---------|
 | Relevé le | Date and time of the run |
-| Date du voyage | The Monday or Friday concerned |
+| Date du voyage | The travel day concerned (Friday, Sunday or Monday) |
 | Trajet | Route name from the rules |
 | N° / Type | Train number; TGV INOUI or OUIGO |
 | Départ / Arrivée | Times shown by the site |
@@ -313,14 +315,21 @@ It creates the task **MaxPlanner Historique**, which runs `run_historique.cmd` *
 - in a hidden console; `uv` is found on the `PATH` or in its usual install folders;
 - the output is appended to `logs/historique.log`.
 
-Consequence of the windows: for the Monday train, the last useful reading is Sunday's 14:00
-run; for the Friday train, it is Friday's 9:00 run.
+Consequence of the windows: the last useful reading is Friday's 9:00 run for the Friday
+trains, Sunday's 14:00 run for the Sunday trains, and also Sunday's 14:00 run for the Monday
+trains.
 
 ```powershell
 Start-ScheduledTask -TaskName "MaxPlanner Historique"                       # run it now
 Get-ScheduledTaskInfo -TaskName "MaxPlanner Historique"                     # last/next run, last result (0 = OK)
 Disable-ScheduledTask -TaskName "MaxPlanner Historique"                     # pause
-Unregister-ScheduledTask -TaskName "MaxPlanner Historique" -Confirm:$false  # remove
+```
+
+To stop the readings for good, remove the task (the history and the logs are kept; run
+`creer_tache.ps1` again to restart):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\arreter_tache.ps1
 ```
 
 A last result of `1` means the run finished with errors or *Non vérifié* rows: check the log.
