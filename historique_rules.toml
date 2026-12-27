@@ -34,6 +34,17 @@ depart_saisie    = "PARIS MONTPARNASSE 1 ET 2"
 arrivee_saisie   = "RENNES"
 depart_resultat  = "PARIS - MONTPARNASSE - HALL 1 & 2"
 arrivee_resultat = "RENNES"
+jours            = ["dimanche"]
+de               = "20:00"
+a                = "22:00"
+types_exclus     = ["OUIGO Train Classique"]
+
+[[trajets]]
+nom              = "Paris → Rennes"
+depart_saisie    = "PARIS MONTPARNASSE 1 ET 2"
+arrivee_saisie   = "RENNES"
+depart_resultat  = "PARIS - MONTPARNASSE - HALL 1 & 2"
+arrivee_resultat = "RENNES"
 jours            = ["lundi"]
 de               = "06:00"
 a                = "07:00"
